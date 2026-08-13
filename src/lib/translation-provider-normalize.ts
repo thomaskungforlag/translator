@@ -7,12 +7,18 @@ type PoeMessage = {
   content: string;
 };
 
+type PoeContentPart = {
+  type?: string;
+  text?: string;
+};
+
 type PoeCompletionResponse = {
   choices?: Array<{
     message?: {
-      content?: string;
+      content?: string | PoeContentPart[];
     };
     text?: string;
+    finish_reason?: string;
   }>;
   output_text?: string;
 };
@@ -33,6 +39,15 @@ class PoeRequestError extends Error {
     super(message);
     this.name = 'PoeRequestError';
     this.status = status;
+  }
+}
+
+class PoeTruncatedResponseError extends Error {
+  constructor(partialContent: string) {
+    super(
+      `Poe stopped generating before the JSON was complete (finish_reason=length, ${partialContent.length} chars). Reduce the segment size or chunk size for this stage.`,
+    );
+    this.name = 'PoeTruncatedResponseError';
   }
 }
 
@@ -61,11 +76,30 @@ function summarizeParseIssues(result: SafeParseResult): string[] {
   });
 }
 
+function flattenPoeContent(content: string | PoeContentPart[] | undefined): string | undefined {
+  if (typeof content === 'string') {
+    return content;
+  }
+
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+
+  return content
+    .filter((part) => part && typeof part === 'object' && part.type !== 'thinking')
+    .map((part) => (typeof part.text === 'string' ? part.text : ''))
+    .join('');
+}
+
 function extractPoeText(response: PoeCompletionResponse): string {
   const firstChoice = response.choices?.[0];
-  const messageContent = firstChoice?.message?.content;
+  const messageContent = flattenPoeContent(firstChoice?.message?.content);
 
   if (messageContent && messageContent.trim().length > 0) {
+    if (firstChoice?.finish_reason === 'length') {
+      throw new PoeTruncatedResponseError(messageContent);
+    }
+
     return messageContent;
   }
 
@@ -104,37 +138,72 @@ function extractJsonText(rawText: string): string {
   return rawText.trim();
 }
 
-function extractBalancedJson(rawText: string): string | null {
-  const starts = ['{', '['] as const;
+/**
+ * Reads one balanced JSON value starting at `startIndex`, ignoring braces and brackets
+ * that appear inside string literals (literary prose regularly contains them).
+ */
+function readBalancedJsonAt(rawText: string, startIndex: number): string | null {
+  const startChar = rawText[startIndex];
+  const endChar = startChar === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
 
-  for (const startChar of starts) {
-    const startIndex = rawText.indexOf(startChar);
+  for (let index = startIndex; index < rawText.length; index += 1) {
+    const char = rawText[index];
 
-    if (startIndex === -1) {
+    if (escaped) {
+      escaped = false;
       continue;
     }
 
-    const endChar = startChar === '{' ? '}' : ']';
-    let depth = 0;
+    if (char === '\\') {
+      escaped = inString;
+      continue;
+    }
 
-    for (let index = startIndex; index < rawText.length; index += 1) {
-      const char = rawText[index];
+    if (char === '"') {
+      inString = !inString;
+      continue;
+    }
 
-      if (char === startChar) {
-        depth += 1;
-      }
+    if (inString) {
+      continue;
+    }
 
-      if (char === endChar) {
-        depth -= 1;
+    if (char === startChar) {
+      depth += 1;
+    } else if (char === endChar) {
+      depth -= 1;
 
-        if (depth === 0) {
-          return rawText.slice(startIndex, index + 1);
-        }
+      if (depth === 0) {
+        return rawText.slice(startIndex, index + 1);
       }
     }
   }
 
   return null;
+}
+
+function collectBalancedJsonCandidates(rawText: string): string[] {
+  const candidates: string[] = [];
+
+  for (let index = 0; index < rawText.length; index += 1) {
+    const char = rawText[index];
+
+    if (char !== '{' && char !== '[') {
+      continue;
+    }
+
+    const candidate = readBalancedJsonAt(rawText, index);
+
+    if (candidate) {
+      candidates.push(candidate);
+      index += candidate.length - 1;
+    }
+  }
+
+  return candidates;
 }
 
 function safeJsonParse(value: string): unknown {
@@ -145,7 +214,7 @@ function safeJsonParse(value: string): unknown {
   }
 }
 
-function extractJsonCandidate(rawText: string): unknown {
+function extractJsonCandidate(rawText: string, targetKey?: string): unknown {
   const stripped = extractJsonText(rawText);
   const direct = safeJsonParse(stripped);
 
@@ -153,13 +222,30 @@ function extractJsonCandidate(rawText: string): unknown {
     return direct;
   }
 
-  const balanced = extractBalancedJson(rawText);
+  const parsedCandidates = collectBalancedJsonCandidates(rawText)
+    .map((candidate) => safeJsonParse(candidate))
+    .filter((candidate) => candidate !== undefined);
 
-  if (!balanced) {
+  if (parsedCandidates.length === 0) {
     return undefined;
   }
 
-  return safeJsonParse(balanced);
+  if (targetKey) {
+    // A reasoning preamble can contain braces of its own, so prefer the block
+    // that actually carries the payload key over the first one in the text.
+    const keyed = parsedCandidates.find(
+      (candidate) =>
+        candidate !== null &&
+        typeof candidate === 'object' &&
+        targetKey in (candidate as Record<string, unknown>),
+    );
+
+    if (keyed !== undefined) {
+      return keyed;
+    }
+  }
+
+  return parsedCandidates[0];
 }
 
 function isRetryablePoeRequestError(error: unknown): boolean {
@@ -217,9 +303,102 @@ async function requestPoeWithRetry(
   throw new Error('Poe request retry loop exhausted unexpectedly.');
 }
 
+const stageTextKeyOrder = [
+  'text',
+  'analysis',
+  'translation',
+  'translation_text',
+  'draft',
+  'voice',
+  'voice_adapted_text',
+  'voiceAdaptedText',
+  'polish',
+  'polished',
+  'polishedText',
+  'polished_text',
+  'copyedit',
+  'copyeditedText',
+  'copyedited_text',
+  'professionalCopyedit',
+  'professional_copyedit',
+  'professional_literary_copyedit',
+  'professional_literary_copyedit_text',
+  'professionalLiteraryCopyeditText',
+  'voiceAdapted',
+  'voice_adapted',
+  'output',
+] as const;
+
+function humanizeStageKey(key: string): string {
+  return key
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .trim();
+}
+
+/**
+ * Stage models sometimes answer with structured objects (`{ tone, imagery, locked_terms }`)
+ * instead of a plain string, especially for source analysis. Flatten those into readable
+ * text instead of dropping the segment.
+ */
+function flattenStageText(value: unknown, depth = 0): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => flattenStageText(item, depth + 1))
+      .filter((item) => item.length > 0)
+      .join(depth === 0 ? '\n' : '; ');
+  }
+
+  if (!value || typeof value !== 'object' || depth >= 3) {
+    return '';
+  }
+
+  return Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => key !== 'index')
+    .map(([key, nested]) => {
+      const flattened = flattenStageText(nested, depth + 1);
+
+      return flattened.length > 0 ? `${humanizeStageKey(key)}: ${flattened}` : '';
+    })
+    .filter((entry) => entry.length > 0)
+    .join('\n');
+}
+
 function toStageResponseShape(candidate: unknown): unknown {
+  const pickStructuredStageText = (record: Record<string, unknown>): string | undefined => {
+    for (const key of stageTextKeyOrder) {
+      const value = record[key];
+
+      if (value && typeof value === 'object') {
+        const flattened = flattenStageText(value);
+
+        if (flattened.length > 0) {
+          return flattened;
+        }
+      }
+    }
+
+    const hasOnlyIndex = Object.keys(record).every((key) => key === 'index');
+
+    if (hasOnlyIndex) {
+      return undefined;
+    }
+
+    const flattenedRecord = flattenStageText(record);
+
+    return flattenedRecord.length > 0 ? flattenedRecord : undefined;
+  };
+
   const pickStageText = (record: Record<string, unknown>): string | undefined =>
-    [
+    ([
       record.text,
       record.analysis,
       record.translation,
@@ -243,7 +422,9 @@ function toStageResponseShape(candidate: unknown): unknown {
       record.voiceAdapted,
       record.voice_adapted,
       record.output,
-    ].find((value) => typeof value === 'string' && value.trim().length > 0) as string | undefined;
+    ].find((value) => typeof value === 'string' && value.trim().length > 0) as
+      | string
+      | undefined) ?? pickStructuredStageText(record);
 
   const normalizeStageItems = (items: unknown[]): Array<{ index: number; text: string }> =>
     items
@@ -620,6 +801,10 @@ function toQaResponseShape(candidate: unknown): unknown {
   return candidate;
 }
 
+function payloadKeyFor(schemaName: PoeSchemaName): 'segments' | 'findings' {
+  return schemaName === 'stage_response' ? 'segments' : 'findings';
+}
+
 function normalizePoePayload(candidate: unknown, schemaName: PoeSchemaName): unknown {
   const base =
     schemaName === 'stage_response'
@@ -627,7 +812,7 @@ function normalizePoePayload(candidate: unknown, schemaName: PoeSchemaName): unk
       : toQaResponseShape(candidate);
 
   if (typeof base === 'string') {
-    const reparsed = extractJsonCandidate(base);
+    const reparsed = extractJsonCandidate(base, payloadKeyFor(schemaName));
 
     if (reparsed !== undefined) {
       return normalizePoePayload(reparsed, schemaName);
@@ -681,9 +866,13 @@ export async function requestPoe(
 async function repairPoeJson(
   context: PoeRequestContext,
   rawResponse: string,
-  schemaName: string,
+  schemaName: PoeSchemaName,
 ): Promise<string> {
-  const targetKey = schemaName === 'stage_response' ? 'segments' : 'findings';
+  const targetKey = payloadKeyFor(schemaName);
+  const shape =
+    schemaName === 'stage_response'
+      ? '{"segments":[{"index":0,"text":"<the full text for this segment as one plain string>"}]}'
+      : '{"findings":[{"segmentIndex":0,"severity":"warning","category":"market_quality","issue":"<what is wrong>","suggestion":"<optional fix>"}]}';
 
   return requestPoeWithRetry(context, [
     {
@@ -694,7 +883,11 @@ async function repairPoeJson(
       role: 'user',
       content: [
         `Repair this response to valid ${schemaName} JSON.`,
+        `Return exactly this shape: ${shape}`,
         `Return a top-level object with a ${targetKey} array, and do not wrap it under another key.`,
+        schemaName === 'stage_response'
+          ? 'Every item must have a numeric "index" and a non-empty "text" string. If the content for a segment is a nested object or list, flatten it into one readable string.'
+          : 'Every item must have a numeric "segmentIndex", a "severity" of info/warning/critical, and a non-empty "issue" string.',
         'Keep the exact semantic content. Return only JSON.',
         rawResponse,
       ].join('\n\n'),
@@ -709,7 +902,7 @@ async function parsePoeJsonWithRepair<T>(
   schemaName: PoeSchemaName,
 ): Promise<T> {
   const parseCandidate = (candidate: string) => {
-    const parsedCandidate = extractJsonCandidate(candidate);
+    const parsedCandidate = extractJsonCandidate(candidate, payloadKeyFor(schemaName));
     const normalized = normalizePoePayload(parsedCandidate, schemaName);
 
     return {
