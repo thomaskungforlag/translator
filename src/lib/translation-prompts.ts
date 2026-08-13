@@ -72,8 +72,28 @@ export async function buildStageInput({
     {
       ...payload,
       reference: [reference, glossaryReference].join('\n\n'),
+      responseFormat: {
+        description:
+          'Reply with this JSON object and nothing else. No prose, no markdown fence, no extra keys.',
+        schema: {
+          segments: [
+            {
+              index: 'number — the source segment index, one entry per source segment',
+              text: 'string — the full stage output for that segment as one plain string',
+            },
+          ],
+        },
+        example: {
+          segments: [
+            { index: 0, text: 'Stage output for segment 0.' },
+            { index: 1, text: 'Stage output for segment 1.' },
+          ],
+        },
+      },
       instructions: [
         ...instructions,
+        'Return a single JSON object shaped exactly like responseFormat.schema.',
+        'The "text" value must always be a plain string. Never nest an object or an array inside it — flatten any structure into one readable string.',
         'Treat locked glossary entries as hard constraints.',
         'If a source segment contains a glossary source term, use the canonical target term exactly as written.',
         'Do not paraphrase locked terminology or replace it with a synonym.',
@@ -114,7 +134,23 @@ export async function buildQaPrompt(
       glossary: seed.glossary,
       styleProfile: seed.styleProfile,
       sourceSegments,
+      responseFormat: {
+        description:
+          'Reply with this JSON object and nothing else. No prose, no markdown fence, no extra keys.',
+        schema: {
+          findings: [
+            {
+              segmentIndex: 'number — the segment the finding applies to',
+              severity: 'string — one of info, warning, critical',
+              category: 'string — one of the categories named in the instructions',
+              issue: 'string — what is wrong',
+              suggestion: 'string — optional concrete fix',
+            },
+          ],
+        },
+      },
       instructions: [
+        'Return a single JSON object shaped exactly like responseFormat.schema, with an empty findings array when nothing is actionable.',
         'Review the final texts against the Swedish source and the reference material.',
         'Check glossary compliance before all other style considerations.',
         'Use the project glossary as the canonical source of translations for named terms and recurring entities.',

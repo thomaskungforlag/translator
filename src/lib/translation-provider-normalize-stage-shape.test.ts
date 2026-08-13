@@ -208,4 +208,138 @@ describe('translation-provider-normalize stage shape', () => {
     ]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('flattens a structured analysis object into segment text without a repair pass', async () => {
+    process.env.AI_PROVIDER = 'poe';
+    process.env.POE_API_KEY = 'test-poe-key';
+
+    const fetchMock = jest.mocked(globalThis.fetch);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        mockPoeResponse(
+          JSON.stringify({
+            segments: [
+              {
+                index: 0,
+                analysis: {
+                  tone: 'Restrained and cold',
+                  imagery: ['grey-green fells', 'spear point'],
+                  locked_terms: { Lez: 'Lez' },
+                },
+              },
+            ],
+          }),
+        ),
+    } as unknown as Response);
+
+    const utils = await loadUtilsModule();
+    const segments = await utils.parseStageResponse('source_analysis', 'prompt');
+
+    expect(segments).toEqual([
+      {
+        index: 0,
+        text: 'tone: Restrained and cold\nimagery: grey-green fells; spear point\nlocked terms: Lez: Lez',
+      },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('picks the payload block when a reasoning preamble contains its own braces', async () => {
+    process.env.AI_PROVIDER = 'poe';
+    process.env.POE_API_KEY = 'test-poe-key';
+
+    const fetchMock = jest.mocked(globalThis.fetch);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        mockPoeResponse(
+          [
+            'Let me plan the shape first: {"plan": "one entry per segment"}',
+            JSON.stringify({ segments: [{ index: 0, text: 'Analysed segment 0' }] }),
+          ].join('\n\n'),
+        ),
+    } as unknown as Response);
+
+    const utils = await loadUtilsModule();
+    const segments = await utils.parseStageResponse('source_analysis', 'prompt');
+
+    expect(segments).toEqual([{ index: 0, text: 'Analysed segment 0' }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps braces inside translated prose from breaking JSON extraction', async () => {
+    process.env.AI_PROVIDER = 'poe';
+    process.env.POE_API_KEY = 'test-poe-key';
+
+    const fetchMock = jest.mocked(globalThis.fetch);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        mockPoeResponse(
+          `Here is the result:\n${JSON.stringify({
+            segments: [{ index: 0, text: 'He read the sigil {ᛉ} aloud.' }],
+          })}`,
+        ),
+    } as unknown as Response);
+
+    const utils = await loadUtilsModule();
+    const segments = await utils.parseStageResponse('source_analysis', 'prompt');
+
+    expect(segments).toEqual([{ index: 0, text: 'He read the sigil {ᛉ} aloud.' }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the production reply that previously fell back to local text', async () => {
+    process.env.AI_PROVIDER = 'poe';
+    process.env.POE_API_KEY = 'test-poe-key';
+
+    const { poeSourceAnalysisReply } = await import('./__fixtures__/poe-source-analysis-reply');
+    const fetchMock = jest.mocked(globalThis.fetch);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: () => mockPoeResponse(poeSourceAnalysisReply),
+    } as unknown as Response);
+
+    const utils = await loadUtilsModule();
+    const segments = await utils.parseStageResponse('source_analysis', 'prompt');
+
+    expect(segments).toHaveLength(1);
+    expect(segments[0].index).toBe(0);
+    expect(segments[0].text).toContain('tone: Cool, restrained, slightly menacing.');
+    expect(segments[0].text).toContain('term: fjällen');
+    expect(segments[0].text).toContain("risk: Polysemy of 'fjäll'");
+    // No repair pass: the reply is understood on the first read.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a truncated Poe response instead of attempting a repair pass', async () => {
+    process.env.AI_PROVIDER = 'poe';
+    process.env.POE_API_KEY = 'test-poe-key';
+
+    const fetchMock = jest.mocked(globalThis.fetch);
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: () => ({
+        choices: [
+          {
+            message: { content: '{"segments":[{"index":0,"text":"Half a sen' },
+            finish_reason: 'length',
+          },
+        ],
+      }),
+    } as unknown as Response);
+
+    const utils = await loadUtilsModule();
+
+    await expect(utils.parseStageResponse('source_analysis', 'prompt')).rejects.toThrow(
+      /finish_reason=length/,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
